@@ -25,6 +25,7 @@ Message → AI extracts JSON + evidence quotes → check quotes against the mess
 - Candidate matching, stage-transition rules and safety checks are plain, testable code.
 - Rule flags come in three levels: **block** (can't approve), **confirm** (tick to approve) and **info**.
 - The audit log stores what the AI proposed, what the recruiter changed and who decided.
+- The public demo is a private sandbox per visitor: state lives in the visitor's browser and the server stays stateless, running the pipeline and rules on each action.
 
 ## Evaluation
 

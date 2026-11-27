@@ -3,9 +3,10 @@ import type { AppState, Candidate, FieldEdit, LogEntry, Message, SenderType, Sug
 import { mockExtract } from "./mock-llm";
 import { buildSuggestions, checkRules, normalizeTiming, type Extractor } from "./pipeline";
 
-// Server-side in-memory "database". Stage 3 swaps this for Postgres with the same functions.
-// Node runs one request handler at a time per tick, and every write below is synchronous,
-// so each approve/reject is all-or-nothing (Postgres will use a real transaction).
+// Demo engine. Each visitor's demo lives in their own browser and is sent with every action.
+// The server holds no shared state: it runs the pipeline and the rules, then returns the new
+// state. Every visitor gets a private sandbox, and nothing is lost when Vercel restarts.
+// When real accounts arrive, the same functions will read and write Postgres instead.
 
 const extractor: Extractor = mockExtract; // Stage 2: swap for the real LLM extractor
 
@@ -13,48 +14,51 @@ export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
-type DB = AppState;
-const g = globalThis as unknown as { __hiredraft?: Promise<DB> };
+const LIMITS = { messages: 40, suggestions: 120, log: 200, candidates: 50 };
+const uid = () => Math.random().toString(36).slice(2, 10);
 
-async function seed(): Promise<DB> {
+export async function seedState(): Promise<AppState> {
   const candidates = seedCandidates();
   const messages = seedMessages();
   const suggestions: Suggestion[] = [];
   for (const m of messages) suggestions.push(...(await buildSuggestions(m, candidates, extractor)));
-  return { candidates, messages, suggestions, log: seedLog() };
+  return withFreshFlags({ candidates, messages, suggestions, log: seedLog() });
 }
 
-const db = () => (g.__hiredraft ??= seed());
-const uid = () => Math.random().toString(36).slice(2, 10);
+// The state comes from the visitor's browser, so check its shape and size first.
+export function checkState(x: unknown): AppState {
+  const s = x as AppState;
+  const ok =
+    s && Array.isArray(s.candidates) && Array.isArray(s.messages) && Array.isArray(s.suggestions) && Array.isArray(s.log) &&
+    s.candidates.length <= LIMITS.candidates && s.messages.length <= LIMITS.messages &&
+    s.suggestions.length <= LIMITS.suggestions && s.log.length <= LIMITS.log;
+  if (!ok) throw new ApiError(400, "Your demo data looks broken. Click “Reset demo” to start fresh.");
+  return structuredClone(s);
+}
 
-function refreshFlags(d: DB, s: Suggestion) {
+function refreshFlags(d: AppState, s: Suggestion) {
   if (s.status !== "pending") return s;
-  const message = d.messages.find((m) => m.id === s.messageId)!;
+  const message = d.messages.find((m) => m.id === s.messageId);
+  if (!message) return s;
   s.flags = [...s.pipelineFlags, ...checkRules(s, { candidates: d.candidates, message, matches: s.matches, basedOnStage: s.basedOnStage })];
   return s;
 }
 
-export async function getState(): Promise<AppState> {
-  const d = await db();
+function withFreshFlags(d: AppState): AppState {
   d.suggestions.forEach((s) => refreshFlags(d, s));
-  return structuredClone(d);
+  return d;
 }
 
-export async function reset() {
-  g.__hiredraft = seed();
-  return getState();
-}
-
-export async function addMessage(input: { text: string; from?: string; senderType?: SenderType; fromEmail?: string }) {
+export async function addMessage(d: AppState, input: { text?: string; from?: string; senderType?: SenderType; fromEmail?: string }) {
   const text = input.text?.trim();
   if (!text) throw new ApiError(400, "Paste some text first.");
   if (text.length > 5000) throw new ApiError(400, "That message is too long. Keep it under 5,000 characters.");
-  const d = await db();
+  if (d.messages.length >= LIMITS.messages) throw new ApiError(400, "The demo inbox is full. Click “Reset demo” to start fresh.");
   const message: Message = {
     id: "p-" + uid(),
     from: input.from?.trim() || `${RECRUITER} (pasted)`,
     fromEmail: input.fromEmail?.trim() || undefined,
-    senderType: input.senderType ?? "recruiter",
+    senderType: (["recruiter", "hiring_manager", "candidate"] as const).find((t) => t === input.senderType) ?? "recruiter",
     source: "Pasted",
     receivedAt: new Date().toISOString(),
     subject: text.slice(0, 40),
@@ -62,18 +66,17 @@ export async function addMessage(input: { text: string; from?: string; senderTyp
   };
   d.messages.push(message);
   d.suggestions.push(...(await buildSuggestions(message, d.candidates, extractor)));
-  return { messageId: message.id, state: await getState() };
+  return { messageId: message.id, state: withFreshFlags(d) };
 }
 
-function findPending(d: DB, id: string) {
+function findPending(d: AppState, id: string) {
   const s = d.suggestions.find((x) => x.id === id);
   if (!s) throw new ApiError(404, "That suggestion no longer exists.");
   if (s.status !== "pending") throw new ApiError(409, `This suggestion was already ${s.status}.`);
   return s;
 }
 
-export async function editSuggestion(id: string, patch: SuggestionPatch) {
-  const d = await db();
+export function editSuggestion(d: AppState, id: string, patch: SuggestionPatch) {
   const s = findPending(d, id);
   if (patch.candidateId !== undefined) {
     const c = d.candidates.find((x) => x.id === patch.candidateId);
@@ -86,27 +89,23 @@ export async function editSuggestion(id: string, patch: SuggestionPatch) {
   if (patch.nextStage) s.nextStage = patch.nextStage;
   if (patch.timingText !== undefined) {
     const message = d.messages.find((m) => m.id === s.messageId)!;
-    s.timing = patch.timingText.trim() ? normalizeTiming(patch.timingText.trim(), message.receivedAt) : null;
+    s.timing = patch.timingText.trim() ? normalizeTiming(patch.timingText.trim().slice(0, 100), message.receivedAt) : null;
   }
-  refreshFlags(d, s);
-  return getState();
+  return withFreshFlags(d);
 }
 
-export async function refreshSuggestion(id: string) {
-  const d = await db();
+export async function refreshSuggestion(d: AppState, id: string) {
   const s = findPending(d, id);
   const message = d.messages.find((m) => m.id === s.messageId)!;
   const fresh = (await buildSuggestions(message, d.candidates, extractor)).find(
     (x) => x.mention === s.mention || x.candidateId === s.candidateId,
   );
   if (!fresh) throw new ApiError(409, "The AI no longer finds an update here. Reject this suggestion.");
-  // Keep the human's candidate pick if they made one.
   if (s.matchBasis === "human") { fresh.candidateId = s.candidateId; fresh.matchBasis = "human"; }
-  const cand = d.candidates.find((c) => c.id === fresh.candidateId);
-  fresh.basedOnStage = cand?.stage ?? null;
+  fresh.basedOnStage = d.candidates.find((c) => c.id === fresh.candidateId)?.stage ?? null;
   fresh.id = s.id;
-  d.suggestions[d.suggestions.indexOf(s)] = refreshFlags(d, fresh);
-  return getState();
+  d.suggestions[d.suggestions.indexOf(s)] = fresh;
+  return withFreshFlags(d);
 }
 
 function describe(f: SuggestionFields, candidates: Candidate[]) {
@@ -123,8 +122,7 @@ function diff(a: SuggestionFields, b: SuggestionFields, candidates: Candidate[])
   return (Object.keys(x) as (keyof typeof x)[]).filter((k) => x[k] !== y[k]).map((k) => ({ field: k, from: x[k], to: y[k] }));
 }
 
-export async function approve(id: string, acknowledged: boolean) {
-  const d = await db();
+export function approve(d: AppState, id: string, acknowledged: boolean) {
   const s = refreshFlags(d, findPending(d, id));
   const blocking = s.flags.filter((f) => f.severity === "block");
   if (blocking.length) throw new ApiError(409, blocking[0].message);
@@ -156,11 +154,10 @@ export async function approve(id: string, acknowledged: boolean) {
     decision: "Approved", decidedBy: RECRUITER, edits: diff(s.original, s, d.candidates), flagsAtDecision: s.flags.map((f) => f.kind),
   };
   d.log.unshift(entry);
-  return getState();
+  return withFreshFlags(d);
 }
 
-export async function reject(id: string, reason: string) {
-  const d = await db();
+export function reject(d: AppState, id: string, reason: string) {
   const s = findPending(d, id);
   const message = d.messages.find((m) => m.id === s.messageId)!;
   s.status = "rejected";
@@ -168,7 +165,7 @@ export async function reject(id: string, reason: string) {
     id: uid(), at: new Date().toISOString(),
     candidate: d.candidates.find((c) => c.id === s.candidateId)?.name ?? s.mention ?? "Unknown",
     change: "Discarded suggestion", source: message.source, decision: "Rejected", decidedBy: RECRUITER,
-    edits: [], reason: reason || "no reason given", flagsAtDecision: s.flags.map((f) => f.kind),
+    edits: [], reason: reason.slice(0, 80) || "no reason given", flagsAtDecision: s.flags.map((f) => f.kind),
   });
-  return getState();
+  return withFreshFlags(d);
 }

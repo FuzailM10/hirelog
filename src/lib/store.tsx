@@ -3,7 +3,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { AppState, SenderType, SuggestionPatch } from "./types";
 
-// The browser keeps no business logic: it shows server state and sends actions.
+// The browser keeps no business logic: the server runs the pipeline and rules on every action.
 
 interface Store {
   state: AppState | null;
@@ -20,11 +20,31 @@ interface Store {
 
 const Ctx = createContext<Store | null>(null);
 
-async function call<T>(url: string, method: string, body?: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method,
-    headers: body ? { "Content-Type": "application/json" } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
+// Each visitor's demo is private: it's saved in their own browser and sent with every action.
+const STORAGE_KEY = "hirelog-demo-v1";
+
+function load(): AppState | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as AppState) : null;
+  } catch {
+    return null;
+  }
+}
+
+function save(state: AppState) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Private browsing or storage blocked: the demo still works until the tab closes.
+  }
+}
+
+async function call<T>(body: Record<string, unknown>): Promise<T> {
+  const res = await fetch("/api/demo", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
     cache: "no-store",
   });
   const data = await res.json().catch(() => ({ error: "The server sent an unreadable reply." }));
@@ -33,26 +53,35 @@ async function call<T>(url: string, method: string, body?: unknown): Promise<T> 
 }
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<AppState | null>(null);
+  const [state, setStateRaw] = useState<AppState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    call<AppState>("/api/state", "GET").then(setState).catch((e) => setError(e.message));
+  const setState = useCallback((s: AppState) => {
+    setStateRaw(s);
+    save(s);
   }, []);
 
-  const run = useCallback(async <T,>(fn: () => Promise<T>): Promise<T | null> => {
+  useEffect(() => {
+    const saved = load();
+    if (saved) setStateRaw(saved);
+    else call<{ state: AppState }>({ op: "init" }).then((r) => setState(r.state)).catch((e) => setError(e.message));
+  }, [setState]);
+
+  const run = useCallback(async (body: Record<string, unknown>): Promise<{ state: AppState; messageId?: string } | null> => {
     setBusy(true);
     setError(null);
     try {
-      return await fn();
+      const r = await call<{ state: AppState; messageId?: string }>(body);
+      setState(r.state);
+      return r;
     } catch (e) {
       setError((e as Error).message);
       return null;
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [setState]);
 
   const value = useMemo<Store>(
     () => ({
@@ -60,32 +89,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       error,
       busy,
       clearError: () => setError(null),
-      addMessage: async (input) => {
-        const r = await run(() => call<{ messageId: string; state: AppState }>("/api/messages", "POST", input));
-        if (!r) return null;
-        setState(r.state);
-        return r.messageId;
-      },
-      edit: async (id, patch) => {
-        const s = await run(() => call<AppState>(`/api/suggestions/${id}`, "PATCH", patch));
-        if (s) setState(s);
-      },
-      approve: async (id, acknowledged) => {
-        const s = await run(() => call<AppState>(`/api/suggestions/${id}`, "POST", { op: "approve", acknowledged }));
-        if (s) setState(s);
-      },
-      reject: async (id, reason) => {
-        const s = await run(() => call<AppState>(`/api/suggestions/${id}`, "POST", { op: "reject", reason }));
-        if (s) setState(s);
-      },
-      refresh: async (id) => {
-        const s = await run(() => call<AppState>(`/api/suggestions/${id}`, "POST", { op: "refresh" }));
-        if (s) setState(s);
-      },
-      reset: async () => {
-        const s = await run(() => call<AppState>("/api/reset", "POST"));
-        if (s) setState(s);
-      },
+      addMessage: async (input) => (await run({ op: "addMessage", state, ...input }))?.messageId ?? null,
+      edit: async (id, patch) => { await run({ op: "edit", state, id, patch }); },
+      approve: async (id, acknowledged) => { await run({ op: "approve", state, id, acknowledged }); },
+      reject: async (id, reason) => { await run({ op: "reject", state, id, reason }); },
+      refresh: async (id) => { await run({ op: "refresh", state, id }); },
+      reset: async () => { await run({ op: "reset" }); },
     }),
     [state, error, busy, run],
   );
