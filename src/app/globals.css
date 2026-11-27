@@ -1,26 +1,51 @@
 @import "tailwindcss";
 
+/* Hirelog tokens: light theme only. Calm teal accent on green-tinted neutrals; amber = needs attention. */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --bg: #e6eee9;        /* soft sage page */
+  --surface: #f5f9f6;   /* off-white cards, never pure white */
+  --sunken: #dae5df;
+  --line: #c6d4cd;
+  --fg: #15231f;
+  --muted: #506560;
+  --accent: #0c6a60;
+  --accent-fg: #f5f9f6;
+  --accent-soft: #cbe7e1;
+  --warn: #8f5400;
+  --warn-soft: #f6e3c2;
+  --bad: #9e2d27;
+  --bad-soft: #f3d5d1;
+  --good: #1c7038;
+  --good-soft: #d1ebd8;
+  color-scheme: light;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-sunken: var(--sunken);
+  --color-line: var(--line);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --color-good: var(--good);
+  --color-good-soft: var(--good-soft);
+  --font-sans: var(--font-body);
+  --font-display: var(--font-heading);
+  --font-mono: var(--font-code);
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--bg) radial-gradient(1200px 600px at 85% -10%, #d3e8e1 0%, transparent 60%) no-repeat;
+  color: var(--fg);
+  font-family: var(--font-body), system-ui, sans-serif;
 }
+
+h1, h2, h3 { text-wrap: balance; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
